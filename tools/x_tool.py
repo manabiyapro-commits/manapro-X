@@ -252,6 +252,13 @@ def check(bdir, posts):
     max_promo = sched.get("max_note_promos_per_week", 2)
     if kinds["情報提供"]:  # W48 までの旧形式の週は、当時の上限（週2本）で確認する
         max_promo = max(max_promo, 2)
+    # 正解の位置の偏り（解答の本文の「正解は X」から数える）。同じ記号が問題数の半分を超えたら注意
+    letters = Counter(m.group(1) for p in posts if p.get("kind") == "解答" and p.get("status") != "却下"
+                      for m in [re.search(r"正解は\s*([A-D])", p["text"])] if m)
+    if letters and sum(letters.values()) >= 4:
+        top, cnt = letters.most_common(1)[0]
+        if cnt * 2 > sum(letters.values()):
+            warns["(週全体)"].append(f"正解が {top} に偏っています（{cnt}/{sum(letters.values())}問）。選択肢の順番を入れ替えてください")
     if kinds["note紹介"] > max_promo:
         errors["(週全体)"].append(f"note紹介が {kinds['note紹介']} 本です。有料noteの紹介は週{max_promo}本までです")
     return errors, warns
