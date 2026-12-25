@@ -10,6 +10,7 @@
   - 解答の「正解は X「…」」が、対応する問題（answer_for）の選択肢 X と一致するか
   - 空らん問題では、正解を（　）に入れた文が原文にあるか
   - 正解の位置（A〜D）の内訳
+過去問（kind 過去問）とその解答は、ここでは照合しない。kakomon.py verify <週次ファイル> で照合する。
 条文XMLは egov_article.py <法令ID> <条> <ディレクトリ> で先に保存しておく。
 「第三十六条」を「第36条」のように算用数字で書いた引用は、漢数字に直して照合する。
 """
@@ -42,11 +43,14 @@ def main():
         s = open(f, encoding="utf-8").read()
         alltext += re.sub(r"<[^>]+>|\s", "", "".join(re.findall(r"<Sentence[^>]*>.*?</Sentence>", s, re.S)))
     md = open(week, encoding="utf-8").read()
-    problems, ng, letters = {}, 0, Counter()
+    problems, ng, letters, kakomon = {}, 0, Counter(), set()
     for p in re.split(r"\n## ", md)[1:]:
         pid = re.search(r"- id: (\S+)", p).group(1)
         kind = re.search(r"- kind: (\S+)", p).group(1)
         body = re.search(r"```text\n(.*?)```", p, re.S).group(1)
+        if kind == "過去問":  # 夜の過去問（2026-W53 から）は kakomon.py verify で照合する
+            kakomon.add(pid)
+            continue
         if kind == "問題":
             for quote in re.findall(r"「([^」]*)」", body):
                 for frag in re.split(r"…|（　）", quote):
@@ -57,6 +61,9 @@ def main():
             problems[pid] = (dict(re.findall(r"([A-D])\. ([^\n　]+)", body)), body)
         elif kind == "解答":
             af = re.search(r"answer_for: (\S+)", p).group(1)
+            if af in kakomon:
+                print(f"-- {pid} -> {af} は過去問の解答（kakomon.py verify で照合）")
+                continue
             m = re.search(r"正解は ([A-D])「(.+?)」", body)
             if not m or af not in problems:
                 print(f"NG {pid}: 正解の書き方か answer_for を確認してください")

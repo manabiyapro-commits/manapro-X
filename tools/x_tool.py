@@ -37,7 +37,8 @@ ROOT = Path(__file__).resolve().parent.parent
 JST = dt.timezone(dt.timedelta(hours=9))
 BUFFER_ENDPOINT = "https://api.buffer.com"
 STATUSES = ("未承認", "承認", "却下", "登録済")
-KINDS = ("問題", "解答", "note紹介", "情報提供")  # 情報提供は W48 までの旧形式
+KINDS = ("問題", "過去問", "解答", "note紹介", "情報提供")  # 情報提供は W48 までの旧形式
+QKINDS = ("問題", "過去問")  # 解答（answer_for）と組になる投稿。問題＝予想問題、過去問＝自治体の過去問（2026-W53 から）
 
 # 誇張・虚偽につながりやすい表現（見つかったら警告。根拠があれば本文で示す）
 RISKY = ["必ず合格", "絶対", "100%", "１００％", "確実に", "誰でも", "簡単に合格", "最短で合格",
@@ -158,10 +159,23 @@ def parse_when(p):
         return None
 
 
-def load_schedule(bdir):
-    """投稿枠の設定（brands/<ブランド>/schedule.json）。なければ時刻のチェックはしない"""
+def load_schedule(bdir, when=None):
+    """投稿枠の設定（brands/<ブランド>/schedule.json）。なければ時刻のチェックはしない。
+    "periods" があれば、投稿日（when）に合う期間の設定を返す（"from" がその日以前で最も新しいもの。
+    最初の期間より前の日付には最初の期間を使う）。when がなければ最新の期間。共通の項目（past_margin_minutes など）は上に書く"""
     p = bdir / "schedule.json"
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    conf = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    periods = sorted(conf.get("periods", []), key=lambda x: x["from"])
+    if not periods:
+        return conf
+    base = {k: v for k, v in conf.items() if k != "periods"}
+    pick = periods[-1] if when is None else periods[0]
+    if when is not None:
+        day = when.strftime("%Y-%m-%d") if hasattr(when, "strftime") else str(when)
+        for per in periods:
+            if per["from"] <= day:
+                pick = per
+    return {**base, **pick}
 
 
 def is_past(p, margin_minutes):
@@ -175,7 +189,6 @@ def check(bdir, posts):
     history = load_history(bdir)
     paid = load_paid_urls(bdir)
     sched = load_schedule(bdir)
-    slots = sched.get("slots", {})  # {"07:30": "朝", "20:00": "夜"}
     margin = sched.get("past_margin_minutes", 15)
     seen_ids = Counter(p.get("id") for p in posts)
     by_id = {p.get("id"): p for p in posts}
@@ -202,10 +215,12 @@ def check(bdir, posts):
                 w.append(f"予定日時が過去（または{margin}分以内）のため、通常の登録では Buffer に登録されません"
                          "（承認はできます。遅延投稿は指示があるときだけ push --catch-up で、予定時刻から24時間以内）")
             hhmm = when.strftime("%H:%M")
+            sched_p = load_schedule(bdir, when)  # 投稿日に合う期間の投稿枠（2026-W53 から時間割が変わった）
+            slots = sched_p.get("slots", {})
             if slots and hhmm not in slots:
                 e.append(f"投稿時刻 {hhmm} は投稿枠（{'・'.join(slots)}）にありません")
-            elif p.get("status") != "登録済" and hhmm not in sched.get("kind_slots", {}).get(p.get("kind"), [hhmm]):
-                e.append(f"{p.get('kind')} の投稿時刻は {'・'.join(sched['kind_slots'][p['kind']])} です（{hhmm} になっています）")
+            elif p.get("status") != "登録済" and hhmm not in sched_p.get("kind_slots", {}).get(p.get("kind"), [hhmm]):
+                e.append(f"{p.get('kind')} の投稿時刻は {'・'.join(sched_p['kind_slots'].get(p['kind'], []))} です（{hhmm} になっています）")
         text = p["text"]
         if not text:
             e.append("本文が空です")
@@ -235,7 +250,7 @@ def check(bdir, posts):
             elif s >= 0.4:
                 w.append(f"過去の投稿と似ています（類似度 {s:.2f}、{h.get('投稿日時', '')}）")
     live = [p for p in posts if p.get("status") != "却下"]
-    check_pairs(posts, sched, errors)
+    check_pairs(posts, bdir, errors)
     for i, a in enumerate(live):
         for b in live[i + 1:]:
             if pair_of(a) == b.get("id") or pair_of(b) == a.get("id"):
@@ -249,7 +264,8 @@ def check(bdir, posts):
             errors[p.get("id", "?")].append(f"同じ日時（{p.get('datetime')}）に複数の投稿があります")
     kinds = Counter(p.get("kind") for p in posts if p.get("status") != "却下")
     total = sum(kinds.values())
-    max_promo = sched.get("max_note_promos_per_week", 2)
+    first = min((w for w in map(parse_when, live) if w), default=None)
+    max_promo = load_schedule(bdir, first).get("max_note_promos_per_week", 2)
     if kinds["情報提供"]:  # W48 までの旧形式の週は、当時の上限（週2本）で確認する
         max_promo = max(max_promo, 2)
     # 正解の位置の偏り（解答の本文の「正解は X」から数える）。同じ記号が問題数の半分を超えたら注意
@@ -295,11 +311,11 @@ def pair_of(p):
     return p.get("answer_for") if p.get("kind") == "解答" else None
 
 
-def check_pairs(posts, sched, errors):
-    """問題と解答の組を確かめる：解答は同じ週の問題を answer_for で指し、決まった時刻（朝の問題→12:00、夜の問題→21:00）に置く。
+def check_pairs(posts, bdir, errors):
+    """問題と解答の組を確かめる：解答は同じ週の問題（予想問題・過去問）を answer_for で指し、決まった時刻に置く
+    （時刻の組は schedule.json の answer_times。2026-W53 から 7:00→8:00、12:00→13:00、20:00 過去問→21:00）。
     問題には解答が1本だけある。片方だけ却下・片方だけの投稿は、問題だけ・解答だけが投稿されてしまうのでエラーにする"""
     by_id = {p.get("id"): p for p in posts}
-    times = sched.get("answer_times", {})
     answers = defaultdict(list)
     for a in posts:
         if a.get("kind") != "解答":
@@ -307,21 +323,21 @@ def check_pairs(posts, sched, errors):
         q = by_id.get(a.get("answer_for"))
         if not a.get("answer_for"):
             errors[a.get("id", "?")].append("解答の投稿には answer_for（対応する問題のID）を書いてください")
-        elif not q or q.get("kind") != "問題":
-            errors[a.get("id", "?")].append(f"answer_for の {a.get('answer_for')} は、この週の「問題」の投稿ではありません")
+        elif not q or q.get("kind") not in QKINDS:
+            errors[a.get("id", "?")].append(f"answer_for の {a.get('answer_for')} は、この週の「問題」「過去問」の投稿ではありません")
         else:
             answers[q["id"]].append(a)
             if (q.get("status") == "却下") != (a.get("status") == "却下"):
                 errors[a.get("id", "?")].append(f"問題 {q['id']} と解答の片方だけが却下されています（両方そろえてください）")
             qw, aw = parse_when(q), parse_when(a)
             if qw and aw:
-                want = times.get(qw.strftime("%H:%M"))
+                want = load_schedule(bdir, qw).get("answer_times", {}).get(qw.strftime("%H:%M"))
                 if want and (aw.date() != qw.date() or aw.strftime("%H:%M") != want):
                     errors[a.get("id", "?")].append(f"解答の日時は、問題 {q['id']}（{q['datetime']}）と同じ日の {want} にしてください")
                 elif aw <= qw:
                     errors[a.get("id", "?")].append(f"解答の日時が、問題 {q['id']} より前になっています")
     for q in posts:
-        if q.get("kind") != "問題" or q.get("status") == "却下":
+        if q.get("kind") not in QKINDS or q.get("status") == "却下":
             continue
         n = len([a for a in answers[q.get("id")] if a.get("status") != "却下"])
         if n != 1:
@@ -568,7 +584,7 @@ def cmd_push(args):
         cand = {x["id"] for x in targets + late}
         drop = []
         for x in targets + late:
-            if x.get("kind") == "問題":
+            if x.get("kind") in QKINDS:
                 a = answer_of.get(x["id"])
                 if not a or (a["id"] not in cand and a["id"] not in registered):
                     drop.append((x, f"解答 {a['id'] if a else '(なし)'} が登録できる状態ではありません（未承認・予定日時が過去など）。問題だけが投稿されないよう、そろってから登録します"))
@@ -618,7 +634,7 @@ def cmd_push(args):
     for p in targets:
         if p["id"] in taken_ids:
             continue
-        unit = [p] + [a for a in targets if p.get("kind") == "問題" and pair_of(a) == p["id"]]
+        unit = [p] + [a for a in targets if p.get("kind") in QKINDS and pair_of(a) == p["id"]]
         taken_ids |= {u["id"] for u in unit}
         if not full and len(unit) <= left:
             selected += unit
